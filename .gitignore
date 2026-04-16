@@ -1,0 +1,49 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Packaging / install
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Test / type caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# CIFAR-10 (torchvision `datasets.CIFAR10("data", ...)`)
+data/
+
+# Training outputs (ddpm_cifar.py: samples_{arch}_{schedule}/, ckpt_epoch*.pt)
+samples_*/
+*.pt
+*.pth
+
+# Logs (if you add TensorBoard, W&B, etc.)
+wandb/
+runs/
+lightning_logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.idea/
+
+# Uncomment if you keep only personal (non-shared) VS Code settings locally:
+# .vscode/
