@@ -1,0 +1,55 @@
+# Multimodal AI Experiments
+
+A collection of experiments exploring diffusion models, transformers, and generative architectures for multimodal learning.
+
+## Current Experiments
+
+### DDPM on CIFAR-10 (`ddpm_cifar.py`)
+
+Three progressively improved experiments training a denoising diffusion probabilistic model on CIFAR-10:
+
+| Experiment | Architecture | Schedule | Notes |
+|------------|-------------|----------|-------|
+| 1 | U-Net | Linear | Ho et al. 2020 baseline |
+| 2 | U-Net | Cosine | Nichol & Dhariwal 2021 improved schedule |
+| 3 | DiT | Cosine | Transformer-based architecture (Peebles & Xie 2023) |
+
+**Setup**
+```bash
+pip install torch torchvision einops
+```
+
+**Run**
+```bash
+python ddpm_cifar.py --arch unet --schedule linear   # exp 1
+python ddpm_cifar.py --arch unet --schedule cosine   # exp 2
+python ddpm_cifar.py --arch dit  --schedule cosine   # exp 3
+```
+
+**Key flags**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--arch` | `unet` | `unet` or `dit` |
+| `--schedule` | `linear` | `linear` or `cosine` |
+| `--T` | `1000` | Diffusion timesteps |
+| `--epochs` | `100` | Training epochs |
+| `--batch` | `128` | Batch size |
+| `--lr` | `2e-4` | Learning rate |
+| `--sample_every` | `10` | Save sample grid every N epochs |
+
+Samples are saved to `samples_{arch}_{schedule}/` and checkpoints every 20 epochs.
+
+## Roadmap
+
+- [ ] Latent diffusion (LDM)
+- [ ] Classifier-free guidance
+- [ ] Text-to-image conditioning
+- [ ] Multimodal DiT variants
+- [ ] Flow matching / rectified flow
+
+## References
+
+- [Ho et al. 2020 — Denoising Diffusion Probabilistic Models](https://arxiv.org/abs/2006.11239)
+- [Nichol & Dhariwal 2021 — Improved DDPM](https://arxiv.org/abs/2102.09672)
+- [Peebles & Xie 2023 — Scalable Diffusion Models with Transformers (DiT)](https://arxiv.org/abs/2212.09748)
