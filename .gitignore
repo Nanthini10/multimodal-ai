@@ -30,6 +30,8 @@ data/
 
 # Training outputs (ddpm_cifar.py: samples_{arch}_{schedule}/, ckpt_epoch*.pt)
 samples_*/
+# compare_training_samples.ipynb
+notebook_sample_runs/
 *.pt
 *.pth
 

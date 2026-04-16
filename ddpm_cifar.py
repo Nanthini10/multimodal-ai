@@ -9,6 +9,7 @@ Run:
   python ddpm_cifar.py --arch unet --schedule linear   # exp 1
   python ddpm_cifar.py --arch unet --schedule cosine   # exp 2
   python ddpm_cifar.py --arch dit  --schedule cosine   # exp 3
+  python ddpm_cifar.py --arch unet --schedule cosine --cfg   # classifier-free guidance (saves grids per w)
 """
 
 import argparse, math, os
@@ -19,6 +20,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms, utils
+
+from ddpm_diffusion import DiffusionSchedule, cosine_schedule, linear_schedule
 
 # ───────────────────────────────────────────────
 # 0. Config
@@ -33,108 +36,16 @@ def get_args():
     p.add_argument("--lr",       type=float, default=2e-4)
     p.add_argument("--device",   default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--sample_every", type=int, default=10)  # epochs
+    # Classifier-free guidance: train with random label dropout; sample with ε_u + w(ε_c - ε_u)
+    p.add_argument("--cfg", action="store_true", help="class-conditional + CFG training/sampling")
+    p.add_argument("--p_uncond", type=float, default=0.1, help="prob. of dropping to null class during training")
+    p.add_argument("--sample_class", type=int, default=0, help="CIFAR class id 0..9 for conditional samples")
+    p.add_argument("--cfg_w", type=float, nargs="+", default=None,
+                   help="guidance weights to log each sample_every (default: 0 1 2 5 if --cfg)")
     return p.parse_args()
 
 # ───────────────────────────────────────────────
-# 1. Noise schedules
-# ───────────────────────────────────────────────
-def linear_schedule(T, beta_start=1e-4, beta_end=0.02):
-    """
-    Ho et al. 2020 original schedule.
-    betas increase linearly from beta_start to beta_end.
-    Problem: signal is still high at t=0, but almost gone very
-    early — the last ~200 steps are near pure noise.
-    """
-    return torch.linspace(beta_start, beta_end, T)
-
-def cosine_schedule(T, s=0.008):
-    """
-    Nichol & Dhariwal 2021 improved schedule.
-    Defines alpha_bar directly via a cosine curve so signal
-    decays smoothly — avoids the abrupt destruction at the
-    end of linear schedule.
-    f(t) = cos^2( (t/T + s) / (1+s) * pi/2 )
-    Clip betas to < 0.999 to avoid numerical issues.
-    """
-    steps = torch.arange(T + 1, dtype=torch.float64)
-    f = torch.cos((steps / T + s) / (1 + s) * math.pi / 2) ** 2
-    alphas_bar = f / f[0]                         # normalise so alpha_bar[0]=1
-    betas = 1 - alphas_bar[1:] / alphas_bar[:-1]
-    return betas.clamp(0, 0.999).float()
-
-class DiffusionSchedule:
-    """
-    Precomputes all derived quantities from the beta schedule.
-    Everything you need for forward process and reverse sampling.
-    """
-    def __init__(self, betas, device):
-        self.T = len(betas)
-        b  = betas.to(device)
-        a  = 1 - b                          # alpha_t
-        ab = torch.cumprod(a, dim=0)        # alpha_bar_t  (cumulative product)
-        ab_prev = F.pad(ab[:-1], (1,0), value=1.0)  # alpha_bar_{t-1}
-
-        self.betas     = b
-        self.alphas    = a
-        self.alpha_bar = ab
-        self.sqrt_ab   = ab.sqrt()
-        self.sqrt_1mab = (1 - ab).sqrt()
-
-        # posterior variance q(x_{t-1} | x_t, x_0)
-        self.post_var       = b * (1 - ab_prev) / (1 - ab)
-        self.post_log_var   = self.post_var.clamp(min=1e-20).log()
-        self.post_mean_c1   = b.sqrt() * (1 - ab_prev) / (1 - ab)   # coeff of x_t
-        self.post_mean_c2   = a.sqrt() * (1 - ab_prev) / (1 - ab)   # coeff of x_0 pred
-
-    def q_sample(self, x0, t, noise=None):
-        """
-        Forward process: corrupt x0 to x_t in ONE step.
-        x_t = sqrt(alpha_bar_t) * x0 + sqrt(1-alpha_bar_t) * eps
-        This is the key closed form that makes training O(1).
-        """
-        if noise is None:
-            noise = torch.randn_like(x0)
-        s_ab  = self.sqrt_ab[t][:, None, None, None]
-        s_1ab = self.sqrt_1mab[t][:, None, None, None]
-        return s_ab * x0 + s_1ab * noise, noise
-
-    @torch.no_grad()
-    def p_sample(self, model, x_t, t_scalar):
-        """
-        One reverse step: x_t -> x_{t-1}
-        Uses the predicted noise to estimate x0, then computes
-        the posterior mean and adds noise (except at t=0).
-        """
-        t_batch = torch.full((x_t.shape[0],), t_scalar,
-                             device=x_t.device, dtype=torch.long)
-        eps_pred = model(x_t, t_batch)
-
-        # recover x0 estimate from noise prediction
-        ab  = self.alpha_bar[t_scalar]
-        x0_pred = (x_t - (1-ab).sqrt() * eps_pred) / ab.sqrt()
-        x0_pred = x0_pred.clamp(-1, 1)
-
-        # posterior mean
-        c1 = self.post_mean_c1[t_scalar]
-        c2 = self.post_mean_c2[t_scalar]
-        mean = c1 * x_t + c2 * x0_pred
-
-        if t_scalar == 0:
-            return mean
-        noise = torch.randn_like(x_t)
-        log_var = self.post_log_var[t_scalar]
-        return mean + (0.5 * log_var).exp() * noise
-
-    @torch.no_grad()
-    def sample(self, model, shape):
-        """Full reverse chain: x_T ~ N(0,I) -> x_0."""
-        x = torch.randn(shape, device=self.betas.device)
-        for t in reversed(range(self.T)):
-            x = self.p_sample(model, x, t)
-        return x
-
-# ───────────────────────────────────────────────
-# 2. U-Net
+# 1. U-Net
 # ───────────────────────────────────────────────
 class SinusoidalEmbedding(nn.Module):
     """
@@ -232,9 +143,17 @@ class UNet(nn.Module):
         ↓ conv head
       Output (3, 32, 32)  ← predicted noise ε̂
     """
-    def __init__(self, img_ch=3, base_ch=64, t_dim=256):
+    def __init__(self, img_ch=3, base_ch=64, t_dim=256, num_classes=None):
         super().__init__()
         ch = base_ch
+        self.t_dim = t_dim
+        # num_classes=10 → embed 0..9 + one null index for CFG dropout / uncond branch
+        self.num_classes = num_classes
+        if num_classes is not None:
+            self.null_class = num_classes
+            self.class_emb = nn.Embedding(num_classes + 1, t_dim)
+        else:
+            self.class_emb = None
         # time embedding: sinusoidal -> two linear layers
         self.t_emb = nn.Sequential(
             SinusoidalEmbedding(ch),
@@ -281,8 +200,12 @@ class UNet(nn.Module):
             nn.Conv2d(ch, img_ch, 1)               # output = predicted noise
         )
 
-    def forward(self, x, t):
-        t_emb = self.t_emb(t)                      # (B, t_dim)
+    def forward(self, x, t, y=None):
+        t_emb = self.t_emb(t)
+        if self.class_emb is not None:
+            if y is None:
+                y = torch.full((x.shape[0],), self.null_class, device=x.device, dtype=torch.long)
+            t_emb = t_emb + self.class_emb(y)
 
         # encoder
         h = self.stem(x)
@@ -384,12 +307,18 @@ class DiT(nn.Module):
       - Loses the inductive spatial bias that U-Net gets from convolutions
     """
     def __init__(self, img_size=32, patch_size=4, in_ch=3,
-                 dim=192, depth=12, heads=3):
+                 dim=192, depth=12, heads=3, num_classes=None):
         super().__init__()
         assert img_size % patch_size == 0
         self.patch_size = patch_size
         self.n_patches  = (img_size // patch_size) ** 2
         patch_dim       = in_ch * patch_size * patch_size  # 3*4*4 = 48
+        self.num_classes = num_classes
+        if num_classes is not None:
+            self.null_class = num_classes
+            self.class_emb = nn.Embedding(num_classes + 1, dim)
+        else:
+            self.class_emb = None
 
         # patchify + linear projection
         self.patch_emb = nn.Linear(patch_dim, dim)
@@ -435,8 +364,12 @@ class DiT(nn.Module):
         x  = x.permute(0, 3, 1, 4, 2, 5)           # (B, C, hw, p, hw, p)
         return x.flatten(4, 5).flatten(2, 3)        # (B, C, H, W)
 
-    def forward(self, x, t):
-        t_emb = self.t_emb(t)                       # (B, dim)
+    def forward(self, x, t, y=None):
+        t_emb = self.t_emb(t)
+        if self.class_emb is not None:
+            if y is None:
+                y = torch.full((x.shape[0],), self.null_class, device=x.device, dtype=torch.long)
+            t_emb = t_emb + self.class_emb(y)
 
         # patchify and embed
         tokens = self.patch_emb(self.patchify(x)) + self.pos_emb
@@ -475,25 +408,28 @@ def train(args):
     betas = (linear_schedule if args.schedule == "linear" else cosine_schedule)(args.T)
     sched = DiffusionSchedule(betas, device)
 
-    # 2. model
+    # 2. model (10 CIFAR classes + null embedding when --cfg)
+    num_classes = 10 if args.cfg else None
     if args.arch == "unet":
-        model = UNet().to(device)
+        model = UNet(num_classes=num_classes).to(device)
     else:
-        model = DiT().to(device)
+        model = DiT(num_classes=num_classes).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"[{args.arch} + {args.schedule}]  params: {n_params:.1f}M")
+    tag = f"{args.arch} + {args.schedule}" + (" + CFG" if args.cfg else "")
+    print(f"[{tag}]  params: {n_params:.1f}M")
 
     opt   = torch.optim.AdamW(model.parameters(), lr=args.lr)
     sched_lr = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.epochs)
     loader = get_data(args.batch)
 
-    out_dir = Path(f"samples_{args.arch}_{args.schedule}")
+    out_dir = Path(f"samples_{args.arch}_{args.schedule}" + ("_cfg" if args.cfg else ""))
     out_dir.mkdir(exist_ok=True)
+    cfg_ws = args.cfg_w if args.cfg_w is not None else ([0.0, 1.0, 2.0, 5.0] if args.cfg else [1.0])
 
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0
-        for x0, _ in loader:
+        for x0, labels in loader:
             x0 = x0.to(device)                        # (B, 3, 32, 32)  in [-1,1]
             B  = x0.shape[0]
 
@@ -503,8 +439,13 @@ def train(args):
             # corrupt x0 to x_t and get the true noise
             x_t, noise = sched.q_sample(x0, t)
 
-            # predict noise with model
-            eps_pred = model(x_t, t)
+            if args.cfg:
+                y = labels.to(device).clone()
+                drop = torch.rand(B, device=device) < args.p_uncond
+                y[drop] = model.null_class
+                eps_pred = model(x_t, t, y)
+            else:
+                eps_pred = model(x_t, t)
 
             # simplified DDPM loss: MSE between true and predicted noise
             loss = F.mse_loss(eps_pred, noise)
@@ -520,14 +461,33 @@ def train(args):
         avg = total_loss / len(loader)
         print(f"epoch {epoch:4d} | loss {avg:.4f}")
 
-        # generate and save sample grid
+        # generate and save sample grid(s)
         if epoch % args.sample_every == 0:
             model.eval()
-            samples = sched.sample(model, (16, 3, 32, 32))
-            samples = (samples.clamp(-1, 1) + 1) / 2     # back to [0,1]
-            utils.save_image(samples, out_dir / f"epoch_{epoch:04d}.png",
-                             nrow=4, padding=2)
-            print(f"  → saved sample grid to {out_dir}/epoch_{epoch:04d}.png")
+            if args.cfg:
+                # CFG: ε = ε_u + w (ε_c - ε_u); larger w → sharper / less diverse
+                for w in cfg_ws:
+                    def eps_fn(x, t_scalar, w=w):
+                        tb = torch.full((x.shape[0],), t_scalar, device=x.device, dtype=torch.long)
+                        y_u = torch.full((x.shape[0],), model.null_class, device=device, dtype=torch.long)
+                        u = model(x, tb, y_u)
+                        if w == 0.0:
+                            return u
+                        y_c = torch.full((x.shape[0],), args.sample_class, device=device, dtype=torch.long)
+                        c = model(x, tb, y_c)
+                        return u + w * (c - u)
+
+                    samples = sched.sample_with_eps_fn(eps_fn, (16, 3, 32, 32))
+                    samples = (samples.clamp(-1, 1) + 1) / 2
+                    path = out_dir / f"epoch_{epoch:04d}_w{w:g}.png"
+                    utils.save_image(samples, path, nrow=4, padding=2)
+                    print(f"  → saved {path}")
+            else:
+                samples = sched.sample(model, (16, 3, 32, 32))
+                samples = (samples.clamp(-1, 1) + 1) / 2
+                utils.save_image(samples, out_dir / f"epoch_{epoch:04d}.png",
+                                 nrow=4, padding=2)
+                print(f"  → saved sample grid to {out_dir}/epoch_{epoch:04d}.png")
 
         # checkpoint
         if epoch % 20 == 0:
